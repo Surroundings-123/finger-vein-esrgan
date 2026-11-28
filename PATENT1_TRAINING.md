@@ -57,7 +57,7 @@ chmod 600 ~/.kaggle/kaggle.json
 
 ---
 
-## 阶段 4：下载数据（100 身份 / 10000 张）
+## 阶段 4：下载数据（100 身份 / 10000 张 + XML 标注）
 
 ```bash
 cd /root/autodl-tmp/finger-vein-esrgan
@@ -65,25 +65,66 @@ unset http_proxy https_proxy all_proxy        # 关代理，让 Kaggle 走直连
 python download_fvsyn_subset.py 100 /root/autodl-tmp/fvsyn
 ```
 
-产物：`/root/autodl-tmp/fvsyn/raw_images/`（10000 张 600×300 灰度 PNG）。
+产物：
+
+- `/root/autodl-tmp/fvsyn/raw_images/`（10000 张 600×300 灰度 PNG）
+- `/root/autodl-tmp/fvsyn/annotations/`（XML：bbox + 4 个关节腔关键点）
+
+> XML 标注官方放在 `fingerveinsyn-5m-part`（Part II）数据集，脚本自动探测路径并下载；
+> 若提示「未探测到 XML 标注路径」，只能走路线 B（身份分类）。
 
 ---
 
-## 阶段 5：生成 manifest
+## 阶段 5：生成 manifest + landmark 标注
 
 ```bash
 python prepare_fingerveinsyn.py \
     --root /root/autodl-tmp/fvsyn \
-    --out_csv manifest_fvsyn.csv
+    --out_csv manifest_fvsyn.csv \
+    --landmark_dir /root/autodl-tmp/fvsyn/landmarks
 ```
 
-会打印 `图片 10000 张 / 身份 100 个（无 landmark 标注，仅身份分类路线）`。
-
-> 此 Kaggle 版 FingerVeinSyn-5M **只有 PNG、无 XML 标注**，因此走「身份分类」路线，不涉及 MTCNN 55 点 landmark。
+- 有 XML → 打印 `图片 10000 / 标注 10000 / 身份 100 / 每份 4 个关键点`，生成 `landmarks/*.npy`，可走路线 A。
+- 无 XML → 打印 `图片 10000 张 / 身份 100 个（无 landmark 标注，仅身份分类路线）`，走路线 B。
 
 ---
 
 ## 阶段 6：训练（静脉识别 + 尺度旋转不变性）
+
+### 路线 A（推荐，专利忠实路线）：MTCNN 特征点 + 相对位置比对
+
+对应专利权利要求 1：IRCNN 锐化 → MTCNN 提取特征点 → 特征点相对 bbox 的位置矩阵与库模板比对 → 判定身份。
+
+```bash
+python train_vein.py \
+    --manifest manifest_fvsyn.csv \
+    --model mtcnn \
+    --landmark_dir /root/autodl-tmp/fvsyn/landmarks \
+    --num_landmarks 4 \
+    --fc_hidden 128 \
+    --use_enhance \
+    --epochs 30 \
+    --batch_size 64 \
+    --size 150,300 \
+    --eval_identify \
+    --eval_invariance \
+    --num_workers 4 \
+    --out_dir checkpoints_vein
+```
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `--model mtcnn` | 开 | 专利 MTCNN(P12/R24/O48 三级) 特征点路线 |
+| `--num_landmarks` | `4` | XML 标注的 4 个关节腔关键点 |
+| `--fc_hidden` | `128` | FC 隐藏维度（专利字面 4096；万张级数据建议 128 防过拟合，可改回 4096） |
+| `--use_enhance` | 开 | 启用 IRCNN 图像增强前端（专利1 的 IRCNN 部分） |
+| `--size` | `150,300` | 缩放目标 `(H,W)`，600×300 缩小一半，保持 2:1 比例 |
+| `--eval_identify` | 开 | gallery/probe 分离的 Rank-1 身份识别评测（专利的比对环节） |
+| `--eval_invariance` | 开 | 训练后验证尺度旋转不变性（专利1 核心创新） |
+
+### 路线 B（简化基线）：ResNet18 身份分类
+
+无 XML 标注时使用：
 
 ```bash
 python train_vein.py \
@@ -106,13 +147,28 @@ python train_vein.py \
 | `--eval_invariance` | 开 | 训练后验证尺度旋转不变性（专利1 核心创新） |
 | `--aug_rotation` | 默认 15 | 训练随机旋转 ±15°（默认值，无需显式传） |
 | `--scale_min/max` | 默认 0.8/1.2 | 训练随机缩放范围（默认值） |
-| ~~`--landmark_dir`~~ | **不传** | 本数据集无 landmark 标注，不传走默认身份分类 |
+| ~~`--landmark_dir`~~ | **不传** | 路线 B 无 landmark 标注，不传走默认身份分类 |
 
 ---
 
 ## 预期结果
 
-训练日志尾部会出现：
+路线 A（MTCNN）日志尾部：
+
+```
+训练完成，最佳验证损失 0.0xxx，权重保存在 checkpoints_vein/best.pth
+==== 身份识别（gallery/probe 分离 Rank-1）====
+  Rank-1 识别率 0.9xxx
+==== 尺度旋转不变性验证（MTCNN 路线 Rank-1）====
+  原图               Rank-1 0.9xxx
+  旋转+15°           Rank-1 0.9xxx
+  缩放0.8            Rank-1 0.9xxx
+  ...
+```
+
+相对位置矩阵天然具备尺度/平移不变性，缩放扰动下 Rank-1 应基本不降；±15° 内旋转靠训练增强保证。
+
+路线 B（ResNet18）日志尾部：
 
 ```
 训练完成，最佳验证准确率 1.0000，权重保存在 checkpoints_vein/best.pth

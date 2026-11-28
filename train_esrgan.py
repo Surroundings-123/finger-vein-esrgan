@@ -68,12 +68,38 @@ class PatchDataset(Dataset):
         return lr_t, hr_t
 
 
-class VGGFeatureExtractor(nn.Module):
-    """VGG19 感知特征提取器（ImageNet 预训练，冻结）"""
+def _find_vgg19_weight(weight_path):
+    """按顺序查找 VGG19 预训练权重，返回可加载的本地路径或 None。
 
-    def __init__(self, layer_index=35):
+    1) 显式传入的 --vgg19_weight 路径
+    2) torchvision 默认缓存目录（离线时可手动把权重放到该目录）
+    """
+    if weight_path and os.path.exists(weight_path):
+        return weight_path
+    hub_dir = os.path.expanduser("~/.cache/torch/hub/checkpoints")
+    for name in ("vgg19-dcbb9e9d.pth", "vgg19_bn-c79401a0.pth"):
+        cand = os.path.join(hub_dir, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+class VGGFeatureExtractor(nn.Module):
+    """VGG19 感知特征提取器（ImageNet 预训练，冻结）。
+
+    优先用本地权重（离线环境），找不到再尝试联网下载。感知损失是 ESRGAN 的核心，
+    被禁用会退化为纯 L1 训练（输出偏模糊），因此这里给出稳健的加载路径。
+    """
+
+    def __init__(self, layer_index=35, weight_path=None):
         super().__init__()
-        vgg = models.vgg19(weights=models.VGG19_Weights.IMAGENET1K_V1)
+        local = _find_vgg19_weight(weight_path)
+        if local is not None:
+            vgg = models.vgg19(weights=None)
+            vgg.load_state_dict(torch.load(local, map_location="cpu"))
+            print(f"[感知损失] 使用本地 VGG19 权重: {local}")
+        else:
+            vgg = models.vgg19(weights=models.VGG19_Weights.IMAGENET1K_V1)
         vgg.eval()
         self.features = nn.Sequential(*list(vgg.features.children())[:layer_index + 1])
         for p in self.features.parameters():
@@ -118,6 +144,10 @@ def main():
     ap.add_argument("--w_gan", type=float, default=0.1)
     ap.add_argument("--no_gan", action="store_true", help="只训生成器（像素+感知损失），不启用对抗")
     ap.add_argument("--no_perceptual", action="store_true", help="不启用 VGG 感知损失")
+    ap.add_argument("--vgg19_weight", default=None,
+                    help="VGG19 预训练权重本地路径（离线环境；默认自动找 torch hub 缓存）")
+    ap.add_argument("--gan_warmup", type=int, default=5,
+                    help="前 N 个 epoch 只训像素+感知损失（生成器预热），再引入对抗，避免判别器早期饱和")
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--device", default=None)
     ap.add_argument("--out_dir", default="checkpoints_esrgan")
@@ -150,7 +180,7 @@ def main():
         d_opt = torch.optim.Adam(disc.parameters(), lr=args.lr, betas=(0.9, 0.99))
     if use_perceptual:
         try:
-            vgg = VGGFeatureExtractor().to(device)
+            vgg = VGGFeatureExtractor(weight_path=args.vgg19_weight).to(device)
             vgg.eval()
         except Exception as e:
             print(f"[警告] VGG19 权重加载失败（可能无法联网），已禁用感知损失: {e}")
@@ -158,6 +188,9 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     for epoch in range(1, args.epochs + 1):
+        gan_active = use_gan and epoch > args.gan_warmup
+        if use_gan and not gan_active:
+            print(f"[预热] epoch {epoch} <= gan_warmup {args.gan_warmup}，只训像素+感知损失")
         g_l1_sum = g_perc_sum = g_gan_sum = d_sum = 0.0
         n = 0
         for lr, hr in loader:
@@ -172,7 +205,7 @@ def main():
                 loss_perc = F.mse_loss(vgg(sr), vgg(hr))
                 g_loss = g_loss + loss_perc * args.w_perceptual
                 g_perc_sum += loss_perc.item()
-            if use_gan:
+            if gan_active:
                 real_pred = disc(hr).detach()
                 fake_pred = disc(sr)
                 loss_gan = ragan_g_loss(real_pred, fake_pred)
@@ -182,7 +215,7 @@ def main():
             g_opt.step()
 
             # 更新判别器
-            if use_gan:
+            if gan_active:
                 d_opt.zero_grad()
                 real_pred = disc(hr)
                 fake_pred = disc(sr.detach())
@@ -197,12 +230,12 @@ def main():
         msg = f"[Epoch {epoch:03d}] L1 {g_l1_sum / n:.4f}"
         if use_perceptual:
             msg += f" | Perceptual {g_perc_sum / n:.4f}"
-        if use_gan:
+        if gan_active:
             msg += f" | G_gan {g_gan_sum / n:.4f} | D {d_sum / n:.4f}"
         print(msg)
 
         torch.save(gen.state_dict(), os.path.join(args.out_dir, f"generator_epoch{epoch}.pth"))
-        if use_gan:
+        if gan_active:
             torch.save(disc.state_dict(), os.path.join(args.out_dir, f"discriminator_epoch{epoch}.pth"))
     print(f"训练完成，权重保存在 {args.out_dir}/")
 

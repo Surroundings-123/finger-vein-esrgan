@@ -27,64 +27,80 @@ git clone <你的仓库地址> /root/autodl-tmp/project
 
 ---
 
-## 阶段 2：一键环境配置
+## 阶段 2：环境配置 + Kaggle 认证
 
 ```bash
 cd /root/autodl-tmp/project
-export KAGGLE_API_TOKEN=KGAT_你的token
-bash setup_autodl.sh
+bash setup_autodl.sh        # 检查 CUDA → 装依赖（numpy<2/opencv<5/sklearn/tqdm/kaggle）→ 建目录 → 验证模型可导入
 ```
 
-> 脚本会自动：检查 CUDA → 装依赖（numpy<2/opencv<5/sklearn/tqdm/kaggle）→ 配 Kaggle token → 建目录 → 验证模型可导入。
+> **Kaggle 认证必须手动配**：`download_fvsyn_subset.py` 读 `~/.kaggle/kaggle.json`（username + key），
+> 不是 setup_autodl.sh 写的 access_token：
+>
+> ```bash
+> mkdir -p ~/.kaggle
+> cat > ~/.kaggle/kaggle.json << 'EOF'
+> {"username":"surroundings","key":"<你的Kaggle API Key>"}
+> EOF
+> chmod 600 ~/.kaggle/kaggle.json
+> ```
 
 ---
 
-## 阶段 3：下载数据（子集，注意 80GB 上限）
+## 阶段 3：下载数据（子集 + XML 标注，注意磁盘上限）
 
 ```bash
-# 包1：原始静脉图（文件名自带身份 ID，够做身份分类+不变性）
-kaggle datasets download -d evanwang98/fingerveinsyn-5m -p /root/autodl-tmp/fvsyn
-
-# 包2：标注(annotations) + mask（要做 landmark 多任务才需要）
-kaggle datasets download -d evanwang98/fingerveinsyn-5m-part -p /root/autodl-tmp/fvsyn
+unset http_proxy https_proxy all_proxy        # 关代理，Kaggle 走直连
+python download_fvsyn_subset.py 100 /root/autodl-tmp/fvsyn
 ```
 
-> 下载前先 `df -h` 看空间。**优先下包1**（身份分类 + 尺度旋转不变性只需图片，文件名带 ID）；要做 MTCNN landmark 分支才需要包2 的 XML 标注。空间不足就只下包1。
+- 脚本只下前 100 个身份（10000 张 PNG），并自动从 Part II 数据集探测下载 XML 标注。
+- 下载前先 `df -h` 看空间。出现「[警告] 未探测到 XML 标注路径」时只能走路线 B（身份分类）。
 
 ---
 
-## 阶段 4：解压 + 数据预处理
+## 阶段 4：数据预处理（manifest + landmarks）
 
 ```bash
-cd /root/autodl-tmp/fvsyn
-unzip fingerveinsyn-5m.zip
-unzip fingerveinsyn-5m-part.zip
-
-# 确认目录结构（看 raw_images/ 和 annotations/ 在哪一层）
-ls -R | head -50
-
-# 生成 manifest + landmarks
 cd /root/autodl-tmp/project
-python prepare_fingerveinsyn.py --root <含raw_images和annotations的目录> \
-    --out_csv manifest_fvsyn.csv --landmark_dir landmarks
+python prepare_fingerveinsyn.py --root /root/autodl-tmp/fvsyn \
+    --out_csv manifest_fvsyn.csv --landmark_dir /root/autodl-tmp/fvsyn/landmarks
 ```
+
+- 有 XML → 打印 `每份 4 个关键点`，生成 `landmarks/*.npy`，可走路线 A（专利 MTCNN）。
+- 无 XML → 打印「仅身份分类路线」，走路线 B（ResNet18）。
 
 ---
 
 ## 阶段 5：训练（专利1 + 专利2）
 
 ```bash
-# ===== 专利1：静脉识别（多身份 + 尺度旋转不变性） =====
-python train_vein.py --manifest manifest_fvsyn.csv --epochs 30 --use_enhance \
-    --landmark_dir landmarks --num_landmarks 4 --size 150,300 --eval_invariance
+# ===== 专利1 路线A（推荐）：MTCNN 特征点 + 相对位置比对 =====
+python train_vein.py --manifest manifest_fvsyn.csv --model mtcnn \
+    --landmark_dir /root/autodl-tmp/fvsyn/landmarks --num_landmarks 4 --fc_hidden 128 \
+    --use_enhance --epochs 30 --batch_size 64 --size 150,300 \
+    --eval_identify --eval_invariance --num_workers 4 --out_dir checkpoints_vein
 
-# ===== 专利2：视频超分（ESRGAN） =====
-python extract_frames.py video.mp4 --out_dir frames    # 抽帧（OpenCV）
-python train_esrgan.py --hr_dir ./frames --epochs 50 --batch_size 8
-python video_sr_pipeline.py --input ./frames --ckpt checkpoints_esrgan/generator_epoch50.pth
+# ===== 专利1 路线B（无 XML 时）：ResNet18 身份分类 =====
+python train_vein.py --manifest manifest_fvsyn.csv --epochs 30 --batch_size 64 \
+    --use_enhance --size 150,300 --eval_invariance --num_workers 4 --out_dir checkpoints_vein
+
+# ===== 专利2：视频超分（ESRGAN，先备 VGG19 权重） =====
+mkdir -p ~/.cache/torch/hub/checkpoints
+wget https://download.pytorch.org/models/vgg19-dcbb9e9d.pth \
+    -O ~/.cache/torch/hub/checkpoints/vgg19-dcbb9e9d.pth
+
+python train_esrgan.py --hr_dir /root/autodl-tmp/fvsyn/raw_images \
+    --epochs 50 --batch_size 16 --patch_size 128 --scale 4 --gan_warmup 5 \
+    --num_workers 4 --out_dir checkpoints_esrgan
+
+# 关键帧修复 + 帧分组推理
+python video_sr_pipeline.py --input ./frames \
+    --ckpt checkpoints_esrgan/generator_epoch50.pth --scale 4
 ```
 
-> 4090 显存 24GB，`--batch_size` 可以开到 8~16，比本地快很多。ESRGAN 网络稳时去掉 `--no_perceptual` 可启用 VGG19 感知损失。
+> 4090 显存 24GB，`--batch_size` 可以开到 8~16。感知损失（VGG19）是专利修复效果的关键，
+> 正式训练必须启用；权重也可放任意路径后用 `--vgg19_weight <路径>` 指定。
 
 ---
 
@@ -106,3 +122,5 @@ tar -czf results.tar.gz checkpoints_vein checkpoints_esrgan manifest_fvsyn.csv
 | 计费 | ¥2.18/时，训练完记得**关机**（关机不扣 GPU 费，只扣少量存储费） |
 | 镜像 | 没选框架前不能开机 |
 | 路径 | Linux 路径 `/root/autodl-tmp/...`，和本地 `C:\...` 不同 |
+| Kaggle 认证 | 手动写 `~/.kaggle/kaggle.json`（username + key），别依赖 setup_autodl.sh |
+| VGG19 权重 | ESRGAN 正式训练前先下载（阶段 5），感知损失是专利关键 |

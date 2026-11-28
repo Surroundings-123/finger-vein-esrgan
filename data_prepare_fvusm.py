@@ -204,18 +204,48 @@ def write_manifest(splits, out_csv):
 
 
 def _make_vein_base(h, w, rng):
-    """生成某身份固定的静脉走向模板（背景亮度 + 暗色静脉曲线）"""
+    """生成某身份固定的静脉走向模板（背景亮度 + 暗色静脉曲线）。
+
+    返回 (img, vein_points)：vein_points 为所有静脉折线点 (x, y) 的集合，
+    用于派生 landmark（静脉特征点）标注。
+    """
     img = np.full((h, w), 160, dtype=np.uint8)
+    all_pts = []
     n_veins = rng.randint(4, 7)
     for _ in range(n_veins):
         y = np.linspace(0, h - 1, 12)
         x0 = rng.uniform(5, w - 5)
         x = x0 + np.cumsum(rng.uniform(-1.5, 1.5, size=y.size))
         x = np.clip(x, 2, w - 3)
-        pts = np.stack([x, y], axis=1).astype(np.int32)
-        cv2.polylines(img, [pts], False,
+        pts = np.stack([x, y], axis=1).astype(np.float32)
+        all_pts.append(pts)
+        cv2.polylines(img, [pts.astype(np.int32)], False,
                       int(rng.uniform(55, 90)), int(rng.uniform(2, 4)))
-    return cv2.GaussianBlur(img, (3, 3), 0)
+    return cv2.GaussianBlur(img, (3, 3), 0), np.concatenate(all_pts, axis=0)
+
+
+def _sample_landmarks(vein_pts, num_landmarks, w, h):
+    """从静脉折线点中采样 num_landmarks 个特征点，返回归一化 landmark + bbox。
+
+    Returns:
+        land: (2*N,) 归一化到 [0,1] 的特征点坐标 [x0,y0,x1,y1,...]
+        bbox: (4,) 归一化 bbox = [cx, cy, w, h]（静脉点包围盒）
+    """
+    n = len(vein_pts)
+    if n == 0:
+        land = np.zeros(num_landmarks * 2, dtype=np.float32)
+        bbox = np.array([0.5, 0.5, 1.0, 1.0], dtype=np.float32)
+        return land, bbox
+    idx = np.linspace(0, n - 1, num_landmarks).astype(int)
+    pts = vein_pts[idx]  # (N, 2) = (x, y)
+    land = np.empty(num_landmarks * 2, dtype=np.float32)
+    land[0::2] = pts[:, 0] / w
+    land[1::2] = pts[:, 1] / h
+    xmin, ymin = vein_pts.min(axis=0)
+    xmax, ymax = vein_pts.max(axis=0)
+    bbox = np.array([(xmin + xmax) / 2 / w, (ymin + ymax) / 2 / h,
+                     (xmax - xmin) / w, (ymax - ymin) / h], dtype=np.float32)
+    return land, bbox
 
 
 def make_synthetic_vein_image(base, rng=None, brightness_jitter=10.0, shift=3):
@@ -235,14 +265,19 @@ def make_synthetic_vein_image(base, rng=None, brightness_jitter=10.0, shift=3):
 
 
 def generate_synthetic_data(root, n_subjects=20, fingers_per_subject=4,
-                            n_per_finger=6, size=(300, 100), seed=42):
+                            n_per_finger=6, size=(300, 100), seed=42,
+                            landmark_dir=None, num_landmarks=55):
     """生成合成静脉数据集，目录结构: root/<subject>/<finger>/session N/<index>.png
 
     每个 (subject, finger) 使用固定的静脉模板（身份一致），再叠加噪声/平移，
     使同一身份的样本可被分类器学习区分。含 session 1 / 2 两次采集（模拟 FV-USM 协议）。
+
+    若提供 landmark_dir，则同时生成 landmark/bbox 标注（.npy），供专利 MTCNN 路线训练。
     """
     rng = np.random.RandomState(seed)
     h, w = size
+    if landmark_dir is not None:
+        os.makedirs(landmark_dir, exist_ok=True)
     fingers = ["left_index", "left_middle", "right_index", "right_middle"]
     created = 0
     for si in range(n_subjects):
@@ -251,7 +286,8 @@ def generate_synthetic_data(root, n_subjects=20, fingers_per_subject=4,
             finger = fingers[fi % len(fingers)]
             # 固定身份模板：用 (seed, subject, finger) 派生独立随机流，保证同身份一致
             ident_rng = np.random.RandomState(seed * 100000 + si * 100 + fi)
-            base = _make_vein_base(h, w, ident_rng)
+            base, vein_pts = _make_vein_base(h, w, ident_rng)
+            land, bbox = _sample_landmarks(vein_pts, num_landmarks, w, h)
             for session in (1, 2):
                 subdir = os.path.join(root, subject, finger, f"session {session}")
                 os.makedirs(subdir, exist_ok=True)
@@ -259,8 +295,14 @@ def generate_synthetic_data(root, n_subjects=20, fingers_per_subject=4,
                     img = make_synthetic_vein_image(base, rng)
                     fname = f"{subject}_{finger.replace('_', '')}_s{session}_{k + 1:03d}.png"
                     cv2.imwrite(os.path.join(subdir, fname), img)
+                    if landmark_dir is not None:
+                        stem = os.path.splitext(fname)[0]
+                        arr = np.concatenate([bbox, land]).astype(np.float32)
+                        np.save(os.path.join(landmark_dir, stem + ".npy"), arr)
                     created += 1
     print(f"已生成 {created} 张合成静脉图 -> {root}")
+    if landmark_dir is not None:
+        print(f"已生成 landmark/bbox 标注 -> {landmark_dir}")
     return created
 
 
@@ -275,6 +317,10 @@ def main():
     ap.add_argument("--n_subjects", type=int, default=20, help="合成数据：被试数")
     ap.add_argument("--fingers_per_subject", type=int, default=4, help="合成数据：每被试手指数")
     ap.add_argument("--n_per_finger", type=int, default=6, help="合成数据：每手指每 session 张数")
+    ap.add_argument("--landmark_dir", default=None,
+                    help="合成数据同时生成 landmark/bbox 标注（.npy）到该目录")
+    ap.add_argument("--num_landmarks", type=int, default=55,
+                    help="合成数据 landmark 点数（专利 55）")
     args = ap.parse_args()
 
     if args.make_synthetic:
@@ -283,6 +329,8 @@ def main():
             n_subjects=args.n_subjects,
             fingers_per_subject=args.fingers_per_subject,
             n_per_finger=args.n_per_finger,
+            landmark_dir=args.landmark_dir,
+            num_landmarks=args.num_landmarks,
         )
 
     samples = scan_dataset(args.root)

@@ -78,7 +78,7 @@ chmod 600 ~/.kaggle/kaggle.json
 
 ## 四、专利1 静脉识别（ZL201910620017.X）
 
-### 4.1 下载数据（100 身份 / 10000 张）
+### 4.1 下载数据（100 身份 / 10000 张 + XML 标注）
 
 ```bash
 cd /root/autodl-tmp/finger-vein-esrgan
@@ -86,21 +86,53 @@ unset http_proxy https_proxy all_proxy        # 关代理，Kaggle 走直连
 python download_fvsyn_subset.py 100 /root/autodl-tmp/fvsyn
 ```
 
-产物：`/root/autodl-tmp/fvsyn/raw_images/`（10000 张 600×300 灰度 PNG）。
+产物：
 
-### 4.2 生成 manifest
+- `/root/autodl-tmp/fvsyn/raw_images/`（10000 张 600×300 灰度 PNG）
+- `/root/autodl-tmp/fvsyn/annotations/`（XML 标注：bbox + 4 个关节腔关键点）
+
+> 脚本会自动从官方标注库 `fingerveinsyn-5m-part`（Part II）数据集探测并下载 XML。
+> 若出现「[警告] 未探测到 XML 标注路径」，说明官方标注布局有变，此时只能走路线 B（身份分类）。
+> 跳过标注下载可加 `--no_ann`。
+
+### 4.2 生成 manifest + landmark 标注
 
 ```bash
 python prepare_fingerveinsyn.py \
     --root /root/autodl-tmp/fvsyn \
-    --out_csv manifest_fvsyn.csv
+    --out_csv manifest_fvsyn.csv \
+    --landmark_dir /root/autodl-tmp/fvsyn/landmarks
 ```
 
-会打印 `图片 10000 张 / 身份 100 个（无 landmark 标注，仅身份分类路线）`。
-
-> 此 Kaggle 版 FingerVeinSyn-5M 只有 PNG、无 XML 标注，走「身份分类」路线，不涉及 MTCNN 55 点 landmark。
+- 有 XML 标注 → 打印 `图片 10000 / 标注 10000 / 身份 100 / 每份 4 个关键点`，
+  生成 `landmarks/*.npy`（= 4 bbox + 4×2 关键点，归一化），可走路线 A（专利 MTCNN）。
+- 无 XML 标注 → 打印 `图片 10000 / 身份 100（无 landmark 标注，仅身份分类路线）`，
+  只能走路线 B（ResNet18 分类）。
 
 ### 4.3 训练
+
+**路线 A（推荐，专利忠实路线）：MTCNN 特征点 + 相对位置比对**（需 4.2 产出 landmarks）
+
+```bash
+python train_vein.py \
+    --manifest manifest_fvsyn.csv \
+    --model mtcnn \
+    --landmark_dir /root/autodl-tmp/fvsyn/landmarks \
+    --num_landmarks 4 \
+    --fc_hidden 128 \
+    --use_enhance \
+    --epochs 30 \
+    --batch_size 64 \
+    --size 150,300 \
+    --eval_identify \
+    --eval_invariance \
+    --num_workers 4 \
+    --out_dir checkpoints_vein
+```
+
+参数：`--model mtcnn` = 专利 IRCNN→MTCNN(P/R/O 三级)→相对位置比对路线；`--num_landmarks 4` 对应 XML 的 4 个关节腔关键点；`--fc_hidden 128` 为 FC 隐藏维度（专利字面值 4096，万张级数据建议 128 防过拟合，也可改回 4096）；`--eval_identify` = gallery/probe 分离 Rank-1 身份识别评测；`--eval_invariance` = 尺度旋转不变性评测。
+
+**路线 B（简化基线）：ResNet18 身份分类**（无 XML 标注时用）
 
 ```bash
 python train_vein.py \
@@ -118,6 +150,21 @@ python train_vein.py \
 
 ### 4.4 预期结果
 
+路线 A（MTCNN）：
+
+```
+训练完成，最佳验证损失 0.0xxx，权重保存在 checkpoints_vein/best.pth
+==== 身份识别（gallery/probe 分离 Rank-1）====
+  Rank-1 识别率 0.9xxx
+==== 尺度旋转不变性验证（MTCNN 路线 Rank-1）====
+  原图               Rank-1 0.9xxx
+  旋转+15°           Rank-1 0.9xxx
+  缩放0.8            Rank-1 0.9xxx
+  ...
+```
+
+路线 B（ResNet18）：
+
 ```
 训练完成，最佳验证准确率 1.0000，权重保存在 checkpoints_vein/best.pth
 
@@ -133,6 +180,18 @@ python train_vein.py \
 
 ## 五、专利2 视频超分（ZL201910707218.3）
 
+### 5.0 准备 VGG19 权重（正式训练必需）
+
+专利的 ESRGAN 感知损失基于 VGG19（权利要求 2）。正式训练必须启用感知损失，建议提前下好权重，避免 AutoDL 上 torch hub 联网下载失败：
+
+```bash
+mkdir -p ~/.cache/torch/hub/checkpoints
+wget https://download.pytorch.org/models/vgg19-dcbb9e9d.pth \
+    -O ~/.cache/torch/hub/checkpoints/vgg19-dcbb9e9d.pth
+```
+
+> wget 失败时：本地浏览器下载后传到 AutoDL 同一路径，或训练时用 `--vgg19_weight <权重路径>` 指定任意位置。
+
 ### 5.1 训练 ESRGAN（RRDBNet）
 
 ```bash
@@ -144,11 +203,13 @@ python train_esrgan.py \
     --batch_size 16 \
     --patch_size 128 \
     --scale 4 \
+    --gan_warmup 5 \
     --num_workers 4 \
     --out_dir checkpoints_esrgan
 ```
 
-- VGG19 感知损失若下载失败会自动禁用（降级为 L1 + RaGAN），不影响流程。
+- `--gan_warmup 5`：前 5 个 epoch 只训像素损失 + 感知损失，之后再开对抗训练，防止 RaGAN 判别器早期饱和。
+- 感知损失（VGG19）是专利修复效果的关键，权重来自 5.0 准备的路径或 `--vgg19_weight`。
 - 显存不足时 `batch_size` 降到 8。
 - 权重产物：`checkpoints_esrgan/generator_epoch50.pth`。
 
@@ -194,3 +255,5 @@ tar -czf results.tar.gz checkpoints_vein checkpoints_esrgan sr_output manifest_f
 | 磁盘 | 只下子集，定期 `df -h` |
 | 计费 | ¥2.18/时，训练完关机 |
 | 路径 | Linux `/root/autodl-tmp/...` |
+| VGG19 权重 | ESRGAN 正式训练前先备好（见 5.0） |
+| 静脉数据标注 | XML 在 Kaggle Part II 数据集，下载脚本自动探测 |

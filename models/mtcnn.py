@@ -4,7 +4,16 @@
 每个网络输出三个分支：分类(cls) + 边界框回归(box) + 特征点定位(landmark)
 
 静脉识别专利中特征点数量为 55（55 个点 x 2 坐标 = 110 输出）。
-架构沿用原版 MTCNN（P/R/O-Net），FC 输入维度根据输入尺寸自动计算，避免手算出错。
+
+结构忠实专利权利要求 1 的描述：
+  - P-Net：全卷积，输入 12x12，输出分类/边界框/特征点三分支
+  - R-Net：卷积后经 FC(4096) -> FC(4096) -> FC(128)，再分三分支
+  - O-Net：卷积后经 FC(4096) -> FC(4096) -> FC(257)，再分三分支
+
+  说明：专利原文写 R-Net 为「4096 -> 4096 -> 128」、O-Net 为「4096 -> 4096 -> 257」，
+  此处严格照实实现。但需注意两层 4096 全连接会带来约 3~4 千万参数量，在小规模静脉
+  数据集上极易过拟合。实际训练可用 fc_hidden 下调（如 128/256，即原版 MTCNN 的规模）
+  以稳定收敛；默认保持专利值以保证「忠实复现」。
 """
 import torch
 import torch.nn as nn
@@ -37,9 +46,12 @@ class PNet(nn.Module):
 
 
 class RNet(nn.Module):
-    """精炼网络：24x24x3 输入"""
+    """精炼网络：24x24x3 输入
 
-    def __init__(self, num_landmarks=55):
+    专利结构：卷积 -> FC(4096) -> FC(4096) -> FC(128) -> 三分支(cls/box/landmark)
+    """
+
+    def __init__(self, num_landmarks=55, fc_hidden=4096):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(3, 28, 3, 1),    # 24 -> 22
@@ -52,7 +64,10 @@ class RNet(nn.Module):
             nn.PReLU(),
         )
         fc_in = self._compute_fc_in(24)
-        self.fc1 = nn.Linear(fc_in, 128)
+        # 专利权利要求1：FC(4096) -> FC(4096) -> FC(128)
+        self.fc1 = nn.Linear(fc_in, fc_hidden)
+        self.fc2 = nn.Linear(fc_hidden, fc_hidden)
+        self.fc3 = nn.Linear(fc_hidden, 128)
         self.prelu = nn.PReLU()
         self.fc_cls = nn.Linear(128, 1)
         self.fc_box = nn.Linear(128, 4)
@@ -67,6 +82,8 @@ class RNet(nn.Module):
         f = self.features(x)
         f = f.view(f.size(0), -1)
         f = self.prelu(self.fc1(f))
+        f = self.prelu(self.fc2(f))
+        f = self.prelu(self.fc3(f))
         cls = torch.sigmoid(self.fc_cls(f))
         box = self.fc_box(f)
         land = self.fc_land(f)
@@ -74,9 +91,12 @@ class RNet(nn.Module):
 
 
 class ONet(nn.Module):
-    """输出网络：48x48x3 输入，最精细"""
+    """输出网络：48x48x3 输入，最精细
 
-    def __init__(self, num_landmarks=55):
+    专利结构：卷积 -> FC(4096) -> FC(4096) -> FC(257) -> 三分支(cls/box/landmark)
+    """
+
+    def __init__(self, num_landmarks=55, fc_hidden=4096):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(3, 32, 3, 1),    # 48 -> 46
@@ -92,11 +112,14 @@ class ONet(nn.Module):
             nn.PReLU(),
         )
         fc_in = self._compute_fc_in(48)
-        self.fc1 = nn.Linear(fc_in, 256)
+        # 专利权利要求1：FC(4096) -> FC(4096) -> FC(257)
+        self.fc1 = nn.Linear(fc_in, fc_hidden)
+        self.fc2 = nn.Linear(fc_hidden, fc_hidden)
+        self.fc3 = nn.Linear(fc_hidden, 257)
         self.prelu = nn.PReLU()
-        self.fc_cls = nn.Linear(256, 1)
-        self.fc_box = nn.Linear(256, 4)
-        self.fc_land = nn.Linear(256, num_landmarks * 2)
+        self.fc_cls = nn.Linear(257, 1)
+        self.fc_box = nn.Linear(257, 4)
+        self.fc_land = nn.Linear(257, num_landmarks * 2)
 
     def _compute_fc_in(self, size):
         with torch.no_grad():
@@ -107,6 +130,8 @@ class ONet(nn.Module):
         f = self.features(x)
         f = f.view(f.size(0), -1)
         f = self.prelu(self.fc1(f))
+        f = self.prelu(self.fc2(f))
+        f = self.prelu(self.fc3(f))
         cls = torch.sigmoid(self.fc_cls(f))
         box = self.fc_box(f)
         land = self.fc_land(f)
@@ -116,19 +141,24 @@ class ONet(nn.Module):
 class MTCNN(nn.Module):
     """三级网络整体封装，便于统一调用"""
 
-    def __init__(self, num_landmarks=55):
+    def __init__(self, num_landmarks=55, fc_hidden=4096):
         super().__init__()
         self.pnet = PNet(num_landmarks)
-        self.rnet = RNet(num_landmarks)
-        self.onet = ONet(num_landmarks)
+        self.rnet = RNet(num_landmarks, fc_hidden)
+        self.onet = ONet(num_landmarks, fc_hidden)
 
     def forward(self, x):
         return self.pnet(x), self.rnet(x), self.onet(x)
 
 
 if __name__ == "__main__":
-    for net, size in [(PNet(), 12), (RNet(), 24), (ONet(), 48)]:
+    # 默认 fc_hidden=4096 会打印较大参数量；冒烟可用 fc_hidden=128 快速验证
+    for net, size in [(PNet(), 12), (RNet(fc_hidden=128), 24), (ONet(fc_hidden=128), 48)]:
         x = torch.randn(2, 3, size, size)
         cls, box, land = net(x)
         print(f"{net.__class__.__name__}: "
               f"cls{tuple(cls.shape)} box{tuple(box.shape)} land{tuple(land.shape)}")
+
+    m = MTCNN(num_landmarks=55, fc_hidden=128)
+    print("MTCNN(fc_hidden=128) 总参数量(M):",
+          sum(p.numel() for p in m.parameters()) / 1e6)
