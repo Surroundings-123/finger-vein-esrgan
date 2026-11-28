@@ -3,8 +3,13 @@ __pycache__/
 *.pyc
 manifest.csv
 manifest_fvsyn.csv
+*_manifest.csv
 landmarks/
 fvusm_syn/
+eye_syn/
+npc_syn/
+vagina_syn/
+demo_output/
 FingerVeinSyn-5M/
 frames/
 sr_output/
