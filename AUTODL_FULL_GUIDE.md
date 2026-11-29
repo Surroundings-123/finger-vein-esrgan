@@ -1,6 +1,6 @@
-# AutoDL 完整训练指南（专利1 静脉识别 + 专利2 视频超分）
+# AutoDL 完整训练指南（五个专利：静脉识别 / 视频超分 / 眼部遮挡 / 鼻咽癌分割 / 阴道管分割）
 
-> 权威版，适用于全新 RTX 4090 从零跑通两个专利。
+> 权威版，适用于全新 RTX 4090 从零跑通五个专利。
 > 代码仓库：https://github.com/Surroundings-123/finger-vein-esrgan.git
 
 ---
@@ -235,11 +235,94 @@ python video_sr_pipeline.py \
 
 ---
 
-## 六、收尾（打包下载 + 关机）
+## 六、专利3 眼部遮挡检测（ZL201910343779.X）
+
+### 6.1 数据
+
+真实训练需要「人脸图 + 遮挡标签 + 双眼坐标」标注数据（可用自建数据集或公开人脸遮挡数据集）。无真实数据时先用合成数据跑通全流程：
+
+```bash
+python data_prepare_eye.py --root /root/autodl-tmp/eye_syn --make_synthetic \
+    --out_csv eye_manifest.csv --n_samples 2000
+```
+
+### 6.2 训练（S11 注意力定位 + S12 反卷积遮挡分类，多任务联合）
+
+```bash
+python train_eye.py --manifest eye_manifest.csv \
+    --epochs 30 --batch_size 32 --device cuda \
+    --out_dir checkpoints_eye
+```
+
+- 损失 = 遮挡分类 CE + 注意力图 MSE + 双眼坐标 MSE（`--w_attn/--w_kp` 调权）。
+- 权重产物：`checkpoints_eye/best.pth`。
+
+---
+
+## 七、专利4 鼻咽癌多模态分割（ZL202210817199.1）
+
+### 7.1 数据
+
+真实训练需要鼻咽癌患者 **T1 / T1C / T2 三模态 MRI**（配准后的 3D 体数据 + 肿瘤分割标注）。无真实数据时先用合成体积跑通：
+
+```bash
+python data_prepare_npc.py --root /root/autodl-tmp/npc_syn --make_synthetic \
+    --out_csv npc_manifest.csv --n_samples 200
+```
+
+### 7.2 训练（共享编码器 + 注意力融合 + GloRe 图卷积）
+
+```bash
+python train_npc.py --manifest npc_manifest.csv \
+    --epochs 100 --batch_size 4 --device cuda \
+    --pretrain_epochs 10 \
+    --out_dir checkpoints_npc
+```
+
+- `--pretrain_epochs 10`：权利要求 4 —— 先用单模态（T1C）预训练共享编码器，再迁移到三模态网络。
+- 损失 = Dice + 交叉熵；显存不足时 `--base 8`。
+- 权重产物：`checkpoints_npc/best.pth`。
+
+---
+
+## 八、专利5 阴道管协同分割（ZL202411915390.5）
+
+### 8.1 数据
+
+真实训练需要阴道管超声/内窥序列（连续帧 + 病灶标注）。无真实数据时先用合成管状序列跑通：
+
+```bash
+python data_prepare_vagina.py --root /root/autodl-tmp/vagina_syn --make_synthetic \
+    --out_csv vagina_manifest.csv --n_samples 1000
+```
+
+### 8.2 训练（可训练核心：多通道特征 + LSTM 时序 + U-Net）
+
+```bash
+python train_vagina.py --manifest vagina_manifest.csv \
+    --epochs 30 --batch_size 8 --device cuda \
+    --out_dir checkpoints_vagina
+```
+
+### 8.3 专利后处理流水线（图割 + 拓扑约束 + 贝塞尔 + 网格细化 + 渲染）
+
+```bash
+python demo_inference.py --out_dir demo_output
+# 或单独验证后处理流水线（无需权重）：
+python vagina_seg_pipeline.py
+```
+
+- 权重产物：`checkpoints_vagina/best.pth`；可视化：`demo_output/vagina_mask.png`。
+
+---
+
+## 九、收尾（打包下载 + 关机）
 
 ```bash
 cd /root/autodl-tmp/finger-vein-esrgan
-tar -czf results.tar.gz checkpoints_vein checkpoints_esrgan sr_output manifest_fvsyn.csv
+tar -czf results.tar.gz checkpoints_vein checkpoints_esrgan sr_output \
+    checkpoints_eye checkpoints_npc checkpoints_vagina demo_output \
+    manifest_fvsyn.csv eye_manifest.csv npc_manifest.csv vagina_manifest.csv
 ```
 
 - AutoDL 控制台「下载」`results.tar.gz` 到本地。

@@ -5,7 +5,8 @@
 - RRDBNet / VGG   ：视频超分专利（ZL201910707218.3，基于 ESRGAN）
 - EyeOcclusionNet：眼部遮挡检测专利（ZL201910343779.X）
 - NPCNet          ：鼻咽癌多模态分割专利（ZL202210817199.1）
-- VaginaTubeSegNet：阴道管协同分割专利（ZL202411915390.5，降级版）
+- VaginaTubeSegNet：阴道管协同分割专利（ZL202411915390.5，可训练核心；
+                    专利后处理流水线见根目录 vagina_seg_pipeline.py）
 """
 from .ir_cnn import IRCNN
 from .mtcnn import MTCNN, PNet, RNet, ONet
