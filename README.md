@@ -265,7 +265,7 @@ cd C:\Users\hj\Documents\Trae-CN\default
 ## 五、AutoDL（4090）完整训练
 
 代码零改动直接上传，仅路径/调用方式不同（Linux 用 `python`，Windows 用 `& $PY`）。
-完整步骤见 [AUTODL_FULL_GUIDE.md](./AUTODL_FULL_GUIDE.md)（含五个专利），核心命令：
+五个专利的核心命令：
 
 ```bash
 # ===== 专利1：静脉识别 =====
