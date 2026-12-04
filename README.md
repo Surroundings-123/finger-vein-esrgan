@@ -262,7 +262,7 @@ cd C:\Users\hj\Documents\Trae-CN\default
 
 ---
 
-## 五、AutoDL（4090）完整训练
+## 五、完整训练
 
 代码零改动直接上传，仅路径/调用方式不同（Linux 用 `python`，Windows 用 `& $PY`）。
 五个专利的核心命令：
