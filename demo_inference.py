@@ -1,22 +1,20 @@
-"""本地端到端推理演示：加载 3 个已训练权重，在合成样本上推理并可视化。
-
-先训练（得到权重），再运行本脚本：
-  python data_prepare_eye.py --root ./eye_syn --make_synthetic --out_csv eye_manifest.csv
-  python train_eye.py --manifest eye_manifest.csv --epochs 20
-  python data_prepare_npc.py --root ./npc_syn --make_synthetic --out_csv npc_manifest.csv
-  python train_npc.py --manifest npc_manifest.csv --epochs 30
-  python data_prepare_vagina.py --root ./vagina_syn --make_synthetic --out_csv vagina_manifest.csv
-  python train_vagina.py --manifest vagina_manifest.csv --epochs 30
-  python demo_inference.py
+"""本地端到端推理演示：加载 5 个专利的已训练权重，推理并可视化。
 
 输出可视化结果到 demo_output/：
-  eye_clear.png / eye_occluded.png / npc_slice.png / vagina_mask.png
+  vein_enhance.png / vein_invariance.png  专利1 静脉识别（IRCNN 增强 + 不变性相似度）
+  sr_compare.png                          专利2 ESRGAN 超分（LR vs SR 对比）
+  eye_clear.png / eye_occluded.png        专利3 眼部遮挡
+  npc_slice.png                           专利4 鼻咽癌分割
+  vagina_mask.png                         专利5 阴道管协同分割
 """
 import argparse
+import glob
 import os
+import re
 
 import cv2
 import numpy as np
+import torch
 
 from serve.engine import build_engine
 from data_prepare_eye import _draw_face, apply_occlusion
@@ -27,6 +25,108 @@ from data_prepare_vagina import _tube_frame, _add_lesion
 def _dice(pred, gt):
     pred, gt = pred.astype(bool), gt.astype(bool)
     return 2 * (pred & gt).sum() / max(pred.sum() + gt.sum(), 1)
+
+
+def _vein_feat(model, path):
+    """与训练一致的预处理：灰度 -> (150,300) -> /255 -> 3通道 -> IRCNN+骨干特征"""
+    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    img = cv2.resize(img, (300, 150), interpolation=cv2.INTER_CUBIC)
+    x = np.repeat((img.astype(np.float32) / 255.0)[np.newaxis], 3, axis=0)
+    t = torch.from_numpy(x)[None]
+    with torch.no_grad():
+        if model.enhance is not None:
+            t = model.enhance(t)
+        f = torch.flatten(model.backbone(t), 1)
+    return f[0].numpy(), img
+
+
+def _cos(a, b):
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+def demo_vein(ckpt, sample_dir, out_dir):
+    """专利1（路线B）：IRCNN 增强可视化 + 同一身份跨扰动特征相似度。"""
+    from train_vein import VeinClassifier
+    paths = sorted(glob.glob(os.path.join(sample_dir, "*.png")))
+    if not os.path.exists(ckpt) or not paths:
+        print(f"[vein] 跳过：权重 {ckpt} 或样例目录 {sample_dir} 不存在")
+        return
+    model = VeinClassifier(num_classes=100, use_enhance=True)
+    model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+    model.eval()
+
+    ref_feat, ref_img = _vein_feat(model, paths[0])
+
+    # IRCNN 增强前后对比
+    x = np.repeat((ref_img.astype(np.float32) / 255.0)[np.newaxis], 3, axis=0)
+    with torch.no_grad():
+        enh = model.enhance(torch.from_numpy(x)[None])
+    enh_img = (enh.squeeze(0).permute(1, 2, 0).clamp(0, 1).numpy() * 255).astype(np.uint8)
+    pair = np.hstack([cv2.cvtColor(ref_img, cv2.COLOR_GRAY2BGR),
+                      cv2.cvtColor(enh_img, cv2.COLOR_RGB2BGR)])
+    cv2.putText(pair, "Input", (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    cv2.putText(pair, "IRCNN Enhanced", (ref_img.shape[1] + 5, 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    cv2.imwrite(os.path.join(out_dir, "vein_enhance.png"), pair)
+
+    # 同一身份跨扰动相似度（按扰动类型统计）
+    groups, tiles = {}, [ref_img]
+    for p in paths[1:]:
+        m = re.search(r"_\d+_(\w+)\.png", p)
+        if not m:
+            continue
+        groups.setdefault(m.group(1), []).append(_cos(ref_feat, _vein_feat(model, p)[0]))
+    picks = {"Rotate": None, "Scale": None, "OpticalBlur": None}
+    for p in paths[1:]:
+        m = re.search(r"_\d+_(\w+)\.png", p)
+        if m and m.group(1) in picks and picks[m.group(1)] is None:
+            picks[m.group(1)] = p
+    for var, p in picks.items():
+        if p is None:
+            continue
+        f, im = _vein_feat(model, p)
+        tiles.append(im)
+    row = np.hstack([cv2.cvtColor(t, cv2.COLOR_GRAY2BGR) for t in tiles])
+    cv2.putText(row, "Reference", (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    for i, (var, p) in enumerate(picks.items()):
+        if p is None:
+            continue
+        f, _ = _vein_feat(model, p)
+        cv2.putText(row, f"{var} sim={_cos(ref_feat, f):.3f}",
+                    (ref_img.shape[1] * (i + 1) + 5, 15),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    cv2.imwrite(os.path.join(out_dir, "vein_invariance.png"), row)
+
+    for var, sims in groups.items():
+        print(f"[vein] 同一身份 {var:12s} 相似度 mean={np.mean(sims):.3f} "
+              f"min={np.min(sims):.3f}")
+
+
+def demo_sr(ckpt, sample_dir, out_dir, device):
+    """专利2：低清输入 -> ESRGAN 4倍超分对比（以静脉样例图为输入）。"""
+    from video_sr_pipeline import load_generator, repair_frame
+    paths = sorted(glob.glob(os.path.join(sample_dir, "*.png")))
+    if not os.path.exists(ckpt) or not paths:
+        print(f"[sr] 跳过：权重 {ckpt} 或样例目录 {sample_dir} 不存在")
+        return
+    model = load_generator(ckpt, scale=4, device=device)
+    hr = cv2.imread(paths[0])
+    h, w = hr.shape[:2]
+    lr = cv2.resize(hr, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+    sr = repair_frame(model, lr, device)
+    lr_up = cv2.resize(lr, (w, h), interpolation=cv2.INTER_CUBIC)
+
+    def psnr(a, b):
+        return float(cv2.PSNR(a, b))
+    print(f"[sr] PSNR: 双三次上采样 {psnr(lr_up, hr):.2f} dB -> "
+          f"ESRGAN 超分 {psnr(sr, hr):.2f} dB")
+
+    comp = np.hstack([lr_up, sr])
+    cv2.putText(comp, "LR x4 (bicubic)", (5, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                0.6, (0, 255, 0), 2)
+    cv2.putText(comp, "ESRGAN SR x4", (w + 5, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                0.6, (0, 255, 0), 2)
+    cv2.imwrite(os.path.join(out_dir, "sr_compare.png"), comp)
 
 
 def demo_eye(engine, out_dir):
@@ -100,6 +200,10 @@ def demo_vagina(engine, out_dir):
 
 def main():
     ap = argparse.ArgumentParser(description="本地推理演示")
+    ap.add_argument("--vein_ckpt", default="checkpoints_vein/best.pth")
+    ap.add_argument("--esrgan_ckpt", default="checkpoints_esrgan/generator_epoch50.pth")
+    ap.add_argument("--vein_sample_dir",
+                    default="FingerVeinSyn-5M/FingerVeinSyn5M/raw_images/example")
     ap.add_argument("--eye_ckpt", default="checkpoints_eye/best.pth")
     ap.add_argument("--npc_ckpt", default="checkpoints_npc/best.pth")
     ap.add_argument("--vagina_ckpt", default="checkpoints_vagina/best.pth")
@@ -108,6 +212,13 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    print("== 静脉识别（路线B） ==")
+    demo_vein(args.vein_ckpt, args.vein_sample_dir, args.out_dir)
+
+    print("== 视频超分 ==")
+    demo_sr(args.esrgan_ckpt, args.vein_sample_dir, args.out_dir, device)
 
     print("== 眼部遮挡 ==")
     demo_eye(build_engine("eye", args.eye_ckpt, args.device), args.out_dir)
